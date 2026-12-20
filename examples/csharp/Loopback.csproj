@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <RollForward>LatestMajor</RollForward>
+  </PropertyGroup>
+
+  <Import Project="../../csharp/Netick.Native.props" />
+
+  <ItemGroup>
+    <ProjectReference Include="../../csharp/Netick/Netick.csproj" />
+  </ItemGroup>
+
+</Project>

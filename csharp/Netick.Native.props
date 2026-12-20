@@ -1,0 +1,25 @@
+<Project>
+
+  <!-- Import it in a program's project: it copies the native library for the RuntimeIdentifier, or for the machine
+       that builds, next to the program. -->
+  <PropertyGroup>
+    <_NetickOs Condition="$(RuntimeIdentifier.StartsWith('win'))">windows</_NetickOs>
+    <_NetickOs Condition="$(RuntimeIdentifier.StartsWith('linux-')) and !$(RuntimeIdentifier.StartsWith('linux-musl'))">linux</_NetickOs>
+    <_NetickOs Condition="$(RuntimeIdentifier.StartsWith('osx'))">macos</_NetickOs>
+    <_NetickArch Condition="'$(RuntimeIdentifier)' != ''">$(RuntimeIdentifier.Substring($([MSBuild]::Add($(RuntimeIdentifier.LastIndexOf('-')), 1))))</_NetickArch>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(RuntimeIdentifier)' == ''">
+    <_NetickOs Condition="$([MSBuild]::IsOSPlatform('Windows'))">windows</_NetickOs>
+    <_NetickOs Condition="$([MSBuild]::IsOSPlatform('Linux'))">linux</_NetickOs>
+    <_NetickOs Condition="$([MSBuild]::IsOSPlatform('OSX'))">macos</_NetickOs>
+    <_NetickArch>$([System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString().ToLowerInvariant())</_NetickArch>
+  </PropertyGroup>
+  <PropertyGroup>
+    <_NetickNative>$(MSBuildThisFileDirectory)../native/$(_NetickOs)/$(_NetickArch)/</_NetickNative>
+    <_NetickNative Condition="'$(_NetickOs)' == 'macos'">$(MSBuildThisFileDirectory)../native/macos/</_NetickNative>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(_NetickOs)' != ''">
+    <None Include="$(_NetickNative)*netick_core.*" Exclude="$(_NetickNative)*.lib" CopyToOutputDirectory="PreserveNewest" Link="%(Filename)%(Extension)" Visible="false" />
+  </ItemGroup>
+
+</Project>
