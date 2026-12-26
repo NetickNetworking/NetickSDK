@@ -29,7 +29,7 @@ extern "C" {
 /* Bump for any public ABI break. Bindings compare this with NkVersion() before struct access. */
 #define NK_ABI_VERSION 109u
 /* Bump when builds can no longer exchange replication packets. */
-#define NK_PROTOCOL_VERSION 28u
+#define NK_PROTOCOL_VERSION 29u
 
 NK_API uint32_t NkVersion(void);
 NK_API uint32_t NkProtocolVersion(void);
