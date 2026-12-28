@@ -27,7 +27,7 @@ tick of that peer, so game code always reads states that existed together. Packe
 holds it behind a resend or splits it apart.
 
 This repository contains the Netick 3 core: the compiled libraries for each platform, the C headers, the C# binding and
-the documentation. The current version is 0.5.10 (ABI 109, protocol 29).
+the documentation. The current version is 0.5.11 (ABI 109, protocol 29).
 
 <p align="center"><img src="docs/images/showcase.jpg" alt="Made with Netick"></p>
 
