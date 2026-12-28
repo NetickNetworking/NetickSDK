@@ -1,6 +1,6 @@
 ---
 name: netick-sdk
-description: Integrate, use, and debug the Netick native C core (netick.h, netick_replay.h) and engine-agnostic C# binding (NetickSDK). Covers world lifecycle, sans-I/O packet loops, compatibility handshakes, entity state and atomic tick coherence, event batches and lifetimes, messaging channels and backpressure, inputs and prediction clock, interpolation, interest groups, sync divisors, state ownership handoff, frame streams/replays, host migration, threading, and diagnosing kicks/errors/stalls.
+description: Integrate, use, and debug the Netick native C core (netick.h, netick_replay.h) and engine-agnostic C# binding (NetickSDK). Covers world lifecycle, sans-I/O packet loops, compatibility handshakes, entity state, layout and quantization, atomic tick coherence, event batches and lifetimes, messaging channels and backpressure, inputs and prediction clock, interpolation, interest groups, sync divisors, state ownership handoff, frame streams/replays, host migration, threading, and diagnosing kicks/errors/stalls.
 ---
 
 <!--
@@ -24,7 +24,7 @@ Everything below describes **public API contracts and observable behaviour**.
 ## 1. Architecture & Core Guarantees
 
 - **Sans-I/O:** Netick builds and consumes complete unreliable datagrams but never opens sockets, resolves addresses, authenticates users, or declares transport timeouts. The host/transport owns sockets, NAT/relays, authentication, and connection admission.
-- **State lives in plain memory:** Each entity owns a fixed-size byte payload (`NkEntityState`). Four-byte-aligned fields pack efficiently; quantize continuous values before writing when bandwidth matters. Use `memcpy` when reading/writing unaligned offsets. In the C# binding, `Quantization` provides matching float/vector/rotation/angle encoders, and all 7 network collection views (`NetworkArray`, `NetworkUnorderedList`, `NetworkDictionary`, `NetworkHashSet`, `NetworkLinkedList`, `NetworkQueue`, `NetworkStack`) accept optional `inversePrecision` and `QuantizedFormat` parameters on `Bind`/`Over`/`ReadOnly` so float-based elements and keys quantize directly in state memory.
+- **State lives in plain memory:** Each entity owns a fixed-size byte payload (`NkEntityState`). Align fields to 4-byte boundaries and quantize continuous floats into signed 32-bit integers whenever bandwidth matters (see Section 5). Use `memcpy` when reading/writing unaligned or raw-bit offsets.
 - **Automatic change detection on step:** Multiple writes to the same field before `NkWorldStep()` collapse to the final value. Transient writes that never reach a step are not network events (use messages for discrete events).
 - **Atomic full-world coherence:** All entities received from a peer advance together on a complete tick boundary, including spawns and despawns. There is **no head-of-line blocking** on state: packet loss can delay a peer's tick until a newer complete tick arrives, never split it across mixed ticks or stall behind an old lost packet.
 - **Symmetric core:** The core does not hardcode client-server vs peer-to-peer. Topologies are composed from `LocalPeer`, `AcceptRemoteEntities`, `Relay`, and per-connection `NkConnectionSetRelay`.
@@ -107,7 +107,39 @@ while (NkWorldPopSend(world, &cursor, &conn, &datagram))
 
 ---
 
-## 5. State, Budgets, Fragmentation & Packet Loss Behaviour
+## 5. State Layout & Quantization
+
+Netick tracks entity state in 4-byte words and delta-compresses changed words on the wire. How you lay out and encode state has a major impact on bandwidth:
+
+- **Align fields to 4-byte boundaries:** Avoid placing frequently changing fields across 4-byte boundaries (a single write crossing a boundary dirties two words). Keep bitflags or small counters packed together inside a 4-byte word only when they change together.
+- **Why quantize floats:** Raw IEEE-754 `float` values flip many exponent and mantissa bits even on tiny continuous moves (and flip sign bits around `0`), producing large per-word deltas on the wire. Storing a scaled signed `int32_t` turns smooth motion into tiny integer deltas that compress heavily.
+- **Keep precision part of your schema:** Every peer must encode and decode a field with the same inverse precision `q` (where precision = `1 / q`, e.g. `q = 1000` for `0.001`, `q = 100` for `0.01`, `q = 10` for `0.1`). Make sure `|maxValue| * q` stays well within signed 32-bit integer range (`2^31 - 1`).
+- **C quantization pattern:**
+  ```c
+  // Symmetric half-away-from-zero rounding (matches Netick's C# Quantization.Encode/Decode):
+  static inline int32_t QuantizeFloat(float v, int32_t q) {
+      return (int32_t)(v * (float)q + (v >= 0.0f ? 0.5f : -0.5f));
+  }
+  static inline float DequantizeFloat(int32_t word, int32_t q) {
+      return (float)word / (float)q;
+  }
+  ```
+  - **Positions / velocities / vectors:** Store one `int32_t` per component (`PositionX`, `PositionY`, `PositionZ`).
+  - **Angles (degrees):** Wrap into `[0, 360)` before scaling, and fold values that round up to `360 * q` back to `0` so the stored word matches the read-back angle.
+  - **Rotations (quaternions):** Normalize, drop the largest-magnitude component (keeping it positive so `q` and `-q` encode identically without dirtying words on sign flips), store the remaining 3 components as `QuantizeFloat(c, q)`, and store `1 + droppedIndex` in the 4th word (`0` = unset/zero rotation). Keep the previous dropped index until its magnitude falls below ~`0.6` so the index does not chatter while turning; reconstruct the dropped component on read via `sqrt(q^2 - w0^2 - w1^2 - w2^2) / q`.
+  - **Raw exact floats:** When bit-exact floats are genuinely required, copy bits with `memcpy` rather than aliasing casts.
+- **C# binding (`Netick.Quantization`):**
+  - Scalars & angles: `Quantization.Encode(value, q)` / `Decode(word, q)`, `Quantization.WrapAngle(degrees)` / `EncodeAngle(degrees, q)`.
+  - Vectors: `Quantization.WriteFloat2`/`WriteFloat3`/`WriteFloat4(int* words, v, q)` and `ReadFloat2`/`ReadFloat3`/`ReadFloat4(int* words, q)`.
+  - Rotations: `Quantization.WriteRotation(int* words, Float4 rotation, int q)` and `ReadRotation(int* words, int q)`. Always write over the existing 4 state words (not a zeroed scratch buffer) so the dropped component stays sticky across ticks.
+  - **Network collections:** All 7 views (`NetworkArray`, `NetworkUnorderedList`, `NetworkDictionary`, `NetworkHashSet`, `NetworkLinkedList`, `NetworkQueue`, `NetworkStack`) accept `inversePrecision` (`q`) and `QuantizedFormat` (`None`, `Float1`, `Float2`, `Float3`, `Float4`, `Rotation`, `Angle`) on `Bind`, `Over`, and `ReadOnly` (`NetworkDictionary` takes `keyFormat` and `valueFormat`):
+    ```csharp
+    var points = NetworkArray<Float3>.Bind(world, entity, offset, length, inversePrecision: 1000, format: QuantizedFormat.Float3);
+    ```
+
+---
+
+## 6. State Budgets, Fragmentation & Packet Loss Behaviour
 
 When state seems "frozen", "slow to update", or "dropped", check these core contracts first:
 
@@ -128,7 +160,7 @@ When state seems "frozen", "slow to update", or "dropped", check these core cont
 
 ---
 
-## 6. Messaging, Channels & Backpressure
+## 7. Messaging, Channels & Backpressure
 
 - **Modes:** `NK_DELIVERY_UNRELIABLE` (fire-and-forget, single datagram, direct connection only) vs `NK_DELIVERY_RELIABLE` (retransmitted until acknowledged, ordered within its `channel`, independent across channels).
 - **Channels (`ReliableChannels`, default 2):** Lower channel numbers have scheduler priority. Keep urgent commands/RPCs on channel 0 and bulk transfers/snapshots on channel 1 so bulk data never head-of-line-blocks RPCs.
@@ -142,7 +174,7 @@ When state seems "frozen", "slow to update", or "dropped", check these core cont
 
 ---
 
-## 7. Inputs, Prediction Clock & Reconciliation
+## 8. Inputs, Prediction Clock & Reconciliation
 
 - **Inputs are ordinary entities** created via `NkInputCreate(world, rowBytes, localPlayers, historyTicks, type, group)`. Register `NkWorldRegisterStateStride(world, type, NkInputStateStride(rowBytes, localPlayers))` identically on every peer before connecting.
 - `historyTicks` must cover prediction lead + worst RTT + jitter + resimulation depth.
@@ -159,7 +191,7 @@ When state seems "frozen", "slow to update", or "dropped", check these core cont
 
 ---
 
-## 8. State Ownership Transfer Behaviour
+## 9. State Ownership Transfer Behaviour
 
 - **Asynchronous negotiation:** `NkEntityRequestStateOwnership(world, entity)` starts a request and reserves an entity slot toward `MaxEntities`. Do **not** start authoring until `NK_EVENT_STATE_OWNER_CHANGED` arrives with `event.Peer == localPeer`.
 - **Preconditions:** Proxy must be valid, visible, enabled, and have complete state; otherwise the request returns `false`.
@@ -171,7 +203,7 @@ When state seems "frozen", "slow to update", or "dropped", check these core cont
 
 ---
 
-## 9. Interpolation, Frame Streams, Replays & Host Migration
+## 10. Interpolation, Frame Streams, Replays & Host Migration
 
 - **Interpolation (`NkConfig.Interpolation = 1`):**
   - `NkConnectionInterpolate(world, conn, renderTime, ...)` and `NkEntityInterpolate` / `NkEntitySample` provide two-snapshot render brackets (`From`, `To`, `Alpha`) for both remote timelines (buffered behind arrival jitter, tuned by `ExtraInterpolationDelay` and `MaxInterpolationDelay` in seconds) and local timelines.
@@ -183,7 +215,7 @@ When state seems "frozen", "slow to update", or "dropped", check these core cont
 
 ---
 
-## 10. Threading & Diagnostics (Kicks, Errors, Stats)
+## 11. Threading & Diagnostics (Kicks, Errors, Stats)
 
 - **Threading contract:**
   - Different `NkWorldId` instances share no state and can run concurrently on separate threads.
